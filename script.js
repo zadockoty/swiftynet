@@ -1,3 +1,5 @@
+const API_BASE = ""; // Same origin, or "https://api.aetherlink.example"
+
 const TRANSLATIONS = {
   en: {
     nav_features: "Features",
@@ -283,6 +285,28 @@ const LEGAL_DOCS = {
 
 let currentLang = "en";
 let selectedPlanLabel = "";
+let mpesaPollTimer = null;
+
+function getPlanKey() {
+  const text = selectedPlanLabel.toLowerCase();
+  if (text.includes("enterprise") || text.includes("biashara")) return "enterprise";
+  if (text.includes("professional") || text.includes("kitaalamu")) return "pro";
+  return "starter";
+}
+
+function setCardStatus(msg) {
+  const status = document.getElementById("card-status");
+  if (!status) return;
+  status.textContent = msg;
+  status.classList.remove("hidden");
+}
+
+function stopMpesaPolling() {
+  if (mpesaPollTimer) {
+    clearInterval(mpesaPollTimer);
+    mpesaPollTimer = null;
+  }
+}
 
 function applyTranslations() {
   const dict = TRANSLATIONS[currentLang] || TRANSLATIONS.en;
@@ -353,6 +377,7 @@ function openPaymentModal() {
 }
 
 function closePaymentModal() {
+  stopMpesaPolling();
   closeModal("payment-modal");
 }
 
@@ -369,15 +394,97 @@ function selectPlan(planName, priceText = "") {
   openPaymentModal();
 }
 
-function handleCardCheckout() {
-  const status = document.getElementById("card-status");
-  if (!status) return;
-  const planText = selectedPlanLabel || "your chosen plan";
-  status.textContent =
+async function handleCardCheckout() {
+  const email = prompt("Enter your account email for billing:")?.trim();
+  if (!email) return;
+
+  setCardStatus(
     currentLang === "sw"
-      ? `Kiungo cha malipo ya kadi kwa ${planText} bado hakijaunganishwa na Stripe/Flutterwave. Tumia M-Pesa au billing@aetherlink.example.`
-      : `Card checkout for ${planText} is not connected to a payment processor yet. Use M-Pesa Pay Bill or contact billing@aetherlink.example.`;
-  status.classList.remove("hidden");
+      ? "Inaandaa ukurasa salama wa malipo..."
+      : "Creating secure checkout session..."
+  );
+
+  try {
+    const res = await fetch(`${API_BASE}/api/payments/card/checkout`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ plan: getPlanKey(), email })
+    });
+    const data = await res.json();
+    if (!res.ok || !data.url) throw new Error(data.error || "Checkout failed");
+    window.location.assign(data.url);
+  } catch (err) {
+    setCardStatus(err.message);
+  }
+}
+
+async function triggerMpesaStkPush(phone, email) {
+  const res = await fetch(`${API_BASE}/api/payments/mpesa/stk-push`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ plan: getPlanKey(), phone, email })
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || "STK Push failed");
+  return data;
+}
+
+async function startMpesaStkFlow(phone, email) {
+  stopMpesaPolling();
+  setCardStatus(
+    currentLang === "sw"
+      ? "Tunatuma ombi la PIN ya M-Pesa kwenye simu yako..."
+      : "Sending M-Pesa PIN prompt to your phone..."
+  );
+
+  const stkData = await triggerMpesaStkPush(phone, email);
+  const checkoutRequestId = stkData.CheckoutRequestID;
+  if (!checkoutRequestId) {
+    throw new Error(stkData.errorMessage || "Missing CheckoutRequestID");
+  }
+
+  setCardStatus(
+    currentLang === "sw"
+      ? "Weka PIN ya M-Pesa kwenye simu. Tunasubiri uthibitisho..."
+      : "Enter your M-Pesa PIN on your phone. Waiting for confirmation..."
+  );
+
+  const startedAt = Date.now();
+  const timeoutMs = 120_000;
+
+  mpesaPollTimer = setInterval(async () => {
+    if (Date.now() - startedAt > timeoutMs) {
+      stopMpesaPolling();
+      setCardStatus(
+        currentLang === "sw"
+          ? "Muda umeisha. Kama umelipa, tuma msimbo wa M-Pesa kwa msaada."
+          : "Timed out waiting for M-Pesa. If paid, send your receipt code to support."
+      );
+      return;
+    }
+
+    try {
+      const res = await fetch(
+        `${API_BASE}/api/payments/mpesa/status/${encodeURIComponent(checkoutRequestId)}`
+      );
+      if (!res.ok) return;
+      const intent = await res.json();
+
+      if (intent.status === "paid") {
+        stopMpesaPolling();
+        setCardStatus(
+          currentLang === "sw"
+            ? `Malipo yamethibitishwa (${intent.mpesa_receipt || "M-Pesa"}). Mpango wako umewashwa.`
+            : `Payment confirmed (${intent.mpesa_receipt || "M-Pesa"}). Your plan is now active.`
+        );
+      } else if (intent.status === "cancelled" || intent.status === "failed") {
+        stopMpesaPolling();
+        setCardStatus(intent.result_desc || "M-Pesa payment was not completed.");
+      }
+    } catch {
+      // Transient network error; keep polling until timeout
+    }
+  }, 3000);
 }
 
 function openLegalModal(docKey) {
